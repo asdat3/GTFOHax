@@ -4,11 +4,21 @@ on:
   push:
     branches: ["master"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-windows:
     name: Windows (MSVC x64)
     runs-on: windows-2025-vs2026
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
       - name: Checkout
@@ -23,6 +33,19 @@ jobs:
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@v3
 
+      - name: Read library version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $props = Get-Content GTFOHax/PropertySheet.props -Raw
+          if ($props -notmatch '<LibraryVersion>([^<]+)</LibraryVersion>') {
+            throw "LibraryVersion not found in GTFOHax/PropertySheet.props"
+          }
+          $v = $Matches[1].Trim()
+          Write-Host "LibraryVersion = ${v}"
+          "version=${v}" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Build (Release|x64)
         run: >
           msbuild GTFOHax.sln
@@ -32,6 +55,60 @@ jobs:
           /m
         env:
           VCPKG_ROOT: C:\vcpkg
+
+      - name: Stage release files
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = ${env:VERSION}
+          $dll = "x64\Release\GTFOHax-v${v}.dll"
+          $exe = "x64\Release\GTFOHax-Injector-v${v}.exe"
+          foreach ($f in @($dll, $exe)) {
+            if (-not (Test-Path $f)) {
+              Write-Host "Contents of x64\Release:"
+              Get-ChildItem x64\Release | Format-Table Name, Length
+              throw "Expected build output is missing: ${f}"
+            }
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $dll, $exe -Destination dist
+          $runUrl = "${env:GITHUB_SERVER_URL}/${env:GITHUB_REPOSITORY}/actions/runs/${env:GITHUB_RUN_ID}"
+          # The injector embeds the DLL, so the .exe on its own is enough to run.
+          $readme = @"
+          GTFOHax v${v} - Windows x64 (MSVC)
+
+          Files
+            GTFOHax-Injector-v${v}.exe   Injector. The GTFOHax DLL is embedded in it,
+                                         so this single file is all you need.
+            GTFOHax-v${v}.dll            The same DLL, in case you want to inject it
+                                         with your own injector.
+
+          How to run
+            1. Start GTFO and wait until you reach the main menu.
+            2. Run GTFOHax-Injector-v${v}.exe. If injection fails, run it as Administrator.
+            3. A message box confirms the injection. Press INSERT in game to open the menu.
+
+          Notes
+            - The injector only looks for a running GTFO.exe, so start the game first.
+            - Settings are stored in GTFOHax.json in the game's working directory.
+            - To inject a DLL from disk instead of the embedded one:
+                GTFOHax-Injector-v${v}.exe path\to\GTFOHax.dll
+
+          Built by GitHub Actions
+            commit  ${env:GITHUB_SHA}
+            run     ${runUrl}
+          "@
+          $readme | Set-Content -Path dist\README.txt -Encoding utf8
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v7
+        with:
+          name: GTFOHax-v${{ steps.version.outputs.version }}-windows-x64
+          path: dist/
+          if-no-files-found: error
 
   build-linux:
     name: Linux (MinGW cross-compile)
@@ -48,6 +125,18 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y mingw-w64 cmake ninja-build
 
+      - name: Read library version
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's|.*<LibraryVersion>\([^<]*\)</LibraryVersion>.*|\1|p' GTFOHax/PropertySheet.props)
+          if [ -z "$version" ]; then
+            echo "LibraryVersion not found in GTFOHax/PropertySheet.props" >&2
+            exit 1
+          fi
+          echo "LibraryVersion = $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Configure
         run: >
           cmake -S . -B build-ci
@@ -57,3 +146,73 @@ jobs:
 
       - name: Build
         run: cmake --build build-ci --parallel
+
+      - name: Stage build files
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for f in "build-ci/GTFOHax-v${VERSION}.dll" "build-ci/injector.exe"; do
+            if [ ! -f "$f" ]; then
+              echo "Expected build output is missing: $f" >&2
+              ls -l build-ci >&2
+              exit 1
+            fi
+            cp "$f" dist/
+          done
+          ls -l dist
+
+      - name: Upload MinGW build
+        uses: actions/upload-artifact@v7
+        with:
+          name: GTFOHax-v${{ steps.version.outputs.version }}-mingw-x64
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish rolling release
+    needs: build-windows
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Windows build
+        uses: actions/download-artifact@v8
+        with:
+          name: GTFOHax-v${{ needs.build-windows.outputs.version }}-windows-x64
+          path: dist
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.build-windows.outputs.version }}
+        run: |
+          set -euo pipefail
+          zip -r -j "GTFOHax-v${VERSION}-windows-x64.zip" dist
+          ls -l "GTFOHax-v${VERSION}-windows-x64.zip"
+
+      # One rolling "latest" release, so the download link never changes. It is
+      # recreated on every push to master and the tag moves to the new commit.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build-windows.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          Automatic build of \`master\` ($GITHUB_SHA).
+
+          Download the zip, read \`README.txt\`, start GTFO, then run the injector.
+          The injector has the DLL embedded, so it is the only file you need.
+          EOF
+          gh release delete latest --repo "$REPO" --cleanup-tag --yes || true
+          gh release create latest \
+            --repo "$REPO" \
+            --target "$GITHUB_SHA" \
+            --title "GTFOHax v${VERSION} (build ${GITHUB_RUN_NUMBER})" \
+            --notes-file notes.md \
+            --prerelease \
+            "GTFOHax-v${VERSION}-windows-x64.zip"

@@ -1,3 +1,20 @@
+# Download
+
+Every push to `master` builds the DLL and the injector on GitHub Actions. The
+result is attached to the rolling [`latest` release](../../releases/tag/latest),
+and to the workflow run itself under **Actions -> Build -> Artifacts**.
+
+The zip contains:
+
+| File | Purpose |
+| --- | --- |
+| `GTFOHax-Injector-v<version>.exe` | Injector with the DLL embedded - the only file you need |
+| `GTFOHax-v<version>.dll` | The same DLL, for use with your own injector |
+| `README.txt` | Short run instructions and the commit the build came from |
+
+Start GTFO first, then run the injector; press `INSERT` in game to open the menu.
+Build it yourself instead by following the instructions below.
+
 # Build Instructions
 
 ## Prerequisites
